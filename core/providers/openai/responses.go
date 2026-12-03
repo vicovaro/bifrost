@@ -1135,6 +1135,13 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			reasoningCopy := *req.ResponsesParameters.Reasoning
 			req.ResponsesParameters.Reasoning = &reasoningCopy
 			explicitEffort := req.ResponsesParameters.Reasoning.Effort != nil
+			// Whether this request asks for reasoning to be off, read before
+			// normalization renames the effort. The always-reasoning correction below
+			// answers that request, and only it: after normalization a disabled
+			// spelling and an active level the row also renames none onto are
+			// indistinguishable. A token budget the gateway scales to the disabled
+			// effort asks for it too.
+			disableRequested := false
 			// A row that rejects reasoning_effort never gains an estimate from a
 			// token budget; an explicit effort is normalized then dropped below.
 			rejectsEffort := reasoningEffortUnsupported(caps)
@@ -1145,6 +1152,7 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 			if req.ResponsesParameters.Reasoning.Effort != nil {
 				// Native field is provided, use it (and clear max_tokens)
 				effort := *req.ResponsesParameters.Reasoning.Effort
+				disableRequested = effort == schemas.ReasoningEffortNone
 				if !rowless {
 					effort = normalizeReasoningEffort(req.Provider, caps, effort)
 				}
@@ -1164,14 +1172,20 @@ func ToOpenAIResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.B
 					maxOutputTokens = utils.GetMaxOutputTokensOrDefault(req.Provider, capModel, DefaultCompletionMaxTokens)
 				}
 				effort := utils.GetReasoningEffortFromBudgetTokens(maxTokens, MinReasoningMaxTokens, maxOutputTokens)
+				disableRequested = effort == schemas.ReasoningEffortNone
 				req.ResponsesParameters.Reasoning.Effort = schemas.Ptr(normalizeReasoningEffort(req.Provider, caps, effort))
 				// Clear max_tokens since OpenAI doesn't use it
 				req.ResponsesParameters.Reasoning.MaxTokens = nil
 			}
-			// A model that always reasons rejects "none"; "minimal" normalizes to its lowest level.
-			if e := req.ResponsesParameters.Reasoning.Effort; e != nil && *e == schemas.ReasoningEffortNone &&
-				(!rowless || !explicitEffort) && !caps.CanDisableReasoning(defaultCanDisableReasoning(capModel)) {
-				req.ResponsesParameters.Reasoning.Effort = schemas.Ptr(caps.NormalizeReasoningEffort(schemas.ReasoningEffortMinimal, defaultEffortControlFor(req.Provider, caps.Provider(), capModel)))
+			// A model that always reasons cannot turn it off, so a request asking to
+			// disable it gets the lowest active level instead. Only a request that asked
+			// counts: an explicit active level the row also renames none onto (none ->
+			// low with low published) is reasoning the caller asked for.
+			canDisable := caps.CanDisableReasoning(defaultCanDisableReasoning(capModel))
+			if disableRequested &&
+				(!rowless || !explicitEffort) && !canDisable &&
+				req.ResponsesParameters.Reasoning.Effort != nil && caps.IsDisabledEffortLabel(*req.ResponsesParameters.Reasoning.Effort) {
+				req.ResponsesParameters.Reasoning.Effort = schemas.Ptr(caps.LowestActiveReasoningEffort(defaultEffortControlFor(req.Provider, caps.Provider(), capModel), canDisable))
 			}
 
 			// summary:"none" is Anthropic-specific (maps to display:"omitted"); strip it for OpenAI.

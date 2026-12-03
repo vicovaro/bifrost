@@ -373877,6 +373877,179 @@
           }
         }
       ]
+    },
+    {
+      "name": "426. Always-reasoning row replaces its renamed disabled effort (#10261) (custom effort disable guard)",
+      "description": "PR #10261: a datasheet row can rename the disabled reasoning label and still declare that it cannot turn reasoning off. reasoning_effort_renames {none: off} translates a caller's effort \"none\" to \"off\" during normalization, and the always-reasoning guard used to test the literal \"none\" afterwards - by which point the value is already \"off\" - so the renamed label went to the wire on a model that rejects an explicit disable. The openai_effdisable provider in tests/integrations/python/config.json points at real OpenAI like the openai_effnone custom in folder 423, and its config.json datasheet_overrides entry (is_custom, mode chat) sets reasoning_effort_levels low|high, renames none to off, and supports_reasoning_disable false: the row publishes two active levels, so the guard's replacement (the lowest active level, via NormalizeReasoningEffort on \"minimal\") lands on \"low\". The custom cases send effort \"none\" on the chat and Responses routes and assert HTTP 200 with extra_fields.raw_request (x-bf-send-back-raw-request) carrying effort \"low\" and explicitly not \"off\" - the exact serialized effort, on each route independently. The controls send the same effort \"none\" to openai_disable, the same row WITHOUT supports_reasoning_disable false: there the model may disable reasoning, so the row's own disabled label \"off\" is correct and must still reach the wire, pinning that the replacement is scoped to a row that cannot disable and not applied to every renaming row. Pre-fix the custom cases fail loudly: the wire carries \"off\" and the not-eql assertion fires (the request itself may still succeed, since OpenAI accepts the key and picks a level). No cleanup needed: the provider and its override row are registered at boot from config.json and inert unless a case names them.",
+      "item": [
+        {
+          "name": "openai_effdisable/gpt-5.4-mini chat reasoning_effort none reaches the wire as low, not its disabled label off - #10261",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "",
+                  "pm.test('the request succeeds (200; auth failures, rate limits and any 5xx fail loudly)', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "",
+                  "pm.test('reasoning_effort is low, the lowest active level - not \"off\", the row disabled label a model that cannot disable reasoning rejects', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect(rr.reasoning_effort, 'wire body: ' + JSON.stringify(rr)).to.eql('low');",
+                  "  pm.expect(rr.reasoning_effort, 'wire body: ' + JSON.stringify(rr)).to.not.eql('off');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai_effdisable\",\n  \"max_tokens\": 48,\n  \"messages\": [\n    { \"role\": \"user\", \"content\": \"Say ok.\" }\n  ],\n  \"reasoning_effort\": \"none\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai_effdisable/gpt-5.4-mini responses reasoning.effort none reaches the wire as low, not its disabled label off - #10261",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "",
+                  "pm.test('the request succeeds (200; auth failures, rate limits and any 5xx fail loudly)', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "",
+                  "pm.test('reasoning.effort is low on the Responses route too - the same always-reasoning guard applies', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect(rr.reasoning, 'wire body: ' + JSON.stringify(rr.reasoning || null)).to.be.an('object');",
+                  "  pm.expect(rr.reasoning.effort, 'wire body: ' + JSON.stringify(rr.reasoning || null)).to.eql('low');",
+                  "  pm.expect(rr.reasoning.effort, 'wire body: ' + JSON.stringify(rr.reasoning || null)).to.not.eql('off');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai_effdisable\",\n  \"max_output_tokens\": 48,\n  \"input\": \"Say ok.\",\n  \"reasoning\": { \"effort\": \"none\" }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/responses",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "responses"
+              ]
+            }
+          }
+        },
+        {
+          "name": "openai_disable/gpt-5.4-mini chat reasoning_effort none reaches the wire as off (a row that CAN disable keeps its renamed label) - #10261",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var txt = pm.response.text() || '';",
+                  "var body = {};",
+                  "try { body = pm.response.json() || {}; } catch (e) { body = {}; }",
+                  "var rr = (body.extra_fields || {}).raw_request;",
+                  "if (typeof rr === 'string') { try { rr = JSON.parse(rr); } catch (e) { rr = null; } }",
+                  "",
+                  "pm.test('the request succeeds (200; auth failures, rate limits and any 5xx fail loudly)', function () {",
+                  "  pm.expect(pm.response.code, 'failed: ' + txt.slice(0, 400)).to.eql(200);",
+                  "});",
+                  "",
+                  "pm.test('reasoning_effort is off: this row declares supports_reasoning_disable true, so its own renamed disabled label is the correct value and must not be replaced', function () {",
+                  "  pm.expect(rr, 'raw_request missing or unparseable - x-bf-send-back-raw-request not honored: ' + txt.slice(0, 300)).to.be.an('object');",
+                  "  pm.expect(rr.reasoning_effort, 'wire body: ' + JSON.stringify(rr)).to.eql('off');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-bf-send-back-raw-request",
+                "value": "true"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"openai_disable\",\n  \"max_tokens\": 48,\n  \"messages\": [\n    { \"role\": \"user\", \"content\": \"Say ok.\" }\n  ],\n  \"reasoning_effort\": \"none\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

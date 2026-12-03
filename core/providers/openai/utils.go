@@ -309,12 +309,15 @@ func omittedEffortReasons(caps schemas.ModelCaps, model string) bool {
 		// omitted, even when its name-based default is "none".
 		return !caps.CanDisableReasoning(defaultCanDisableReasoning(model))
 	}
-	// A row can spell its disabled default in its own dialect (none → off);
-	// omitted effort then agrees with an explicit disabled label. Only on a
-	// model that can disable reasoning — an always-reasoning row maps "none"
-	// onto its lowest rung, which is not the disabled state.
-	if label, ok := caps.EffortLabelFor(schemas.ReasoningEffortNone); ok && label == effort &&
-		caps.CanDisableReasoning(defaultCanDisableReasoning(model)) {
+	// A row can spell its disabled default in its own dialect (none → off), and a
+	// default inherited from a base row arrives in THAT row's dialect while the
+	// custom row may rename the disabled state differently. Comparing the strings
+	// would read either as reasoning, so the test is semantic: the default disables
+	// reasoning when the row recognises it as its disabled label, or when it names no
+	// effort at all. Only on a model that can disable reasoning — an always-reasoning
+	// row maps "none" onto its lowest rung, which is not the disabled state.
+	if caps.CanDisableReasoning(defaultCanDisableReasoning(model)) &&
+		(caps.IsDisabledEffortLabel(effort) || !caps.NamesReasoningEffort(effort, nil)) {
 		return false
 	}
 	return true
@@ -334,7 +337,7 @@ func defaultEffortControl(provider schemas.ModelProvider, model string) *schemas
 		levels = append(levels, schemas.ReasoningEffortXHigh)
 	}
 	// MiniMax accepts "max" on every chat model (and defaults to it); M2.x ignores effort entirely.
-	if (acceptsMaxEffort(model) && provider != schemas.BytePlus) || provider == schemas.MiniMax || provider == schemas.Baseten {
+	if acceptsMaxEffort(model) || provider == schemas.MiniMax || provider == schemas.Baseten {
 		levels = append(levels, schemas.ReasoningEffortMax)
 	}
 	return &schemas.EffortControl{Levels: levels}
@@ -344,11 +347,17 @@ func defaultEffortControl(provider schemas.ModelProvider, model string) *schemas
 // (BytePlus, MiniMax, Baseten) to a custom provider; OpenAI/Azure/xAI stay
 // name-based on the hosted catalog, so a custom key keeps the client's xhigh.
 func defaultEffortControlFor(provider, base schemas.ModelProvider, model string) *schemas.EffortControl {
+	custom := provider != base
 	switch base {
 	case schemas.BytePlus, schemas.MiniMax, schemas.Baseten:
 		provider = base
 	}
-	return defaultEffortControl(provider, model)
+	control := defaultEffortControl(provider, model)
+	// Ark's no-max cap is scoped to custom providers; built-in BytePlus keeps the name ladder.
+	if custom && base == schemas.BytePlus {
+		control.Levels = slices.DeleteFunc(control.Levels, func(l string) bool { return l == schemas.ReasoningEffortMax })
+	}
+	return control
 }
 
 // includeXHighInDefaultLadder reports whether the OpenAI-dialect fallback

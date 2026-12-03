@@ -6602,3 +6602,153 @@ func TestToOpenAIResponsesRequest_RootSchemaComposition(t *testing.T) {
 		})
 	}
 }
+
+// A row can rename the disabled label (none -> off) and still refuse to turn
+// reasoning off. Normalization renames first, so the always-reasoning guard has to
+// recognize the row's own disabled label, not just the literal "none" it replaced.
+func TestToOpenAIResponsesRequest_AlwaysReasoningRejectsRenamedDisabledLabel(t *testing.T) {
+	installCapabilityRecord(t, "luna-off", &schemas.ModelCapabilities{
+		ReasoningEffortLevels:    []string{"low", "medium", "high"},
+		ReasoningEffortRenames:   map[string]string{"none": "off"},
+		SupportsReasoningDisable: schemas.Ptr(false),
+		SupportsReasoning:        schemas.Ptr(true),
+	})
+	out := ToOpenAIResponsesRequest(nil, &schemas.BifrostResponsesRequest{
+		Provider: schemas.OpenAI,
+		Model:    "luna-off",
+		Input: []schemas.ResponsesMessage{{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
+		}},
+		Params: &schemas.ResponsesParameters{
+			Reasoning: &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr(schemas.ReasoningEffortNone)},
+		},
+	})
+	if out == nil {
+		t.Fatal("expected an OpenAI responses request")
+	}
+	if out.Reasoning == nil || out.Reasoning.Effort == nil {
+		t.Fatal("expected a reasoning effort on the wire")
+	}
+	if got := *out.Reasoning.Effort; got == "off" {
+		t.Fatalf("a model that cannot disable reasoning must not receive its disabled label, got %q", got)
+	} else if got != "low" {
+		t.Fatalf("expected the lowest active level, got %q", got)
+	}
+}
+
+// The Responses route shares the chat guard's scope: an explicit active level that
+// the row also uses as its none-rename target is the caller's own choice, so only a
+// request that asked to disable reasoning gets the lowest active level.
+func TestToOpenAIResponsesRequest_AlwaysReasoningKeepsExplicitActiveRungThatRenamesNone(t *testing.T) {
+	installCapabilityRecord(t, "luna-low", &schemas.ModelCapabilities{
+		ReasoningEffortLevels:    []string{"minimal", "low", "high"},
+		ReasoningEffortRenames:   map[string]string{"none": "low"},
+		SupportsReasoningDisable: schemas.Ptr(false),
+		SupportsReasoning:        schemas.Ptr(true),
+	})
+	newReq := func(effort string) *schemas.BifrostResponsesRequest {
+		return &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenAI,
+			Model:    "luna-low",
+			Input: []schemas.ResponsesMessage{{
+				Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
+			}},
+			Params: &schemas.ResponsesParameters{
+				Reasoning: &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr(effort)},
+			},
+		}
+	}
+
+	out := ToOpenAIResponsesRequest(nil, newReq("low"))
+	require.NotNil(t, out)
+	require.NotNil(t, out.Reasoning)
+	require.NotNil(t, out.Reasoning.Effort)
+	require.Equal(t, "low", *out.Reasoning.Effort,
+		"an explicit low is a published rung, not a disable request")
+
+	disabled := ToOpenAIResponsesRequest(nil, newReq(schemas.ReasoningEffortNone))
+	require.NotNil(t, disabled.Reasoning)
+	require.NotNil(t, disabled.Reasoning.Effort)
+	require.Equal(t, "minimal", *disabled.Reasoning.Effort,
+		"a request to disable reasoning lands on this ladder's lowest active level, minimal")
+}
+
+// The Responses route shares the correction, so it must land on an active level too:
+// a row renaming both none and minimal onto its disabled spelling turns the
+// correction's own replacement into a disabled label unless it is clamped.
+func TestToOpenAIResponsesRequest_AlwaysReasoningCorrectionNeverEmitsADisabledLabel(t *testing.T) {
+	installCapabilityRecord(t, "luna-renamed-minimal", &schemas.ModelCapabilities{
+		ReasoningEffortLevels:    []string{"low", "high"},
+		ReasoningEffortRenames:   map[string]string{"none": "off", "minimal": "off"},
+		SupportsReasoningDisable: schemas.Ptr(false),
+		SupportsReasoning:        schemas.Ptr(true),
+	})
+	newReq := func() *schemas.BifrostResponsesRequest {
+		return &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenAI,
+			Model:    "luna-renamed-minimal",
+			Input: []schemas.ResponsesMessage{{
+				Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
+			}},
+			Params: &schemas.ResponsesParameters{
+				Reasoning: &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr(schemas.ReasoningEffortNone)},
+			},
+		}
+	}
+
+	out := ToOpenAIResponsesRequest(nil, newReq())
+	require.NotNil(t, out)
+	require.NotNil(t, out.Reasoning)
+	require.NotNil(t, out.Reasoning.Effort)
+	require.Equal(t, "low", *out.Reasoning.Effort,
+		"the correction must land on an active level, never the row's disabled spelling")
+
+	budgetReq := newReq()
+	budgetReq.Params.Reasoning = &schemas.ResponsesParametersReasoning{MaxTokens: schemas.Ptr(0)}
+	budgetOut := ToOpenAIResponsesRequest(nil, budgetReq)
+	require.NotNil(t, budgetOut)
+	require.NotNil(t, budgetOut.Reasoning)
+	require.NotNil(t, budgetOut.Reasoning.Effort)
+	require.Equal(t, "low", *budgetOut.Reasoning.Effort,
+		"an inferred disable must land on an active level too")
+}
+
+// The Responses-side consequence of an inherited active default: the row allows
+// sampling fields only while reasoning is off, so a request that omits effort keeps
+// its temperature only when the inherited default really means "off". An inherited
+// default naming an active level must strip it, as the base row alone did.
+func TestToOpenAIResponsesRequest_InheritedActiveDefaultStripsSampling(t *testing.T) {
+	t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+	schemas.SetCapabilityResolver(func(p schemas.ModelProvider, m string) *schemas.ModelCapabilities {
+		switch {
+		case p == "acme" && m == "gpt-5.1":
+			return &schemas.ModelCapabilities{
+				ReasoningEffortRenames:   map[string]string{"none": "off"},
+				SupportsReasoningDisable: schemas.Ptr(true),
+			}
+		case p == schemas.OpenAI && m == "gpt-5.1":
+			return &schemas.ModelCapabilities{
+				DefaultReasoningEffort: schemas.Ptr("deep"),
+				ReasoningEffortRenames: map[string]string{"high": "deep"},
+				ConditionallyUnsupportedFields: map[string]string{
+					schemas.FieldTemperature: schemas.ConditionWhenEffortNone,
+				},
+			}
+		}
+		return nil
+	})
+	out := ToOpenAIResponsesRequest(customProviderContext(schemas.OpenAI), &schemas.BifrostResponsesRequest{
+		Provider: "acme",
+		Model:    "gpt-5.1",
+		Input: []schemas.ResponsesMessage{{
+			Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+			Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hello")},
+		}},
+		Params: &schemas.ResponsesParameters{Temperature: schemas.Ptr(0.2)},
+	})
+	require.NotNil(t, out)
+	require.Nil(t, out.Temperature, "a row that reasons strips the when_effort_none sampling field")
+}

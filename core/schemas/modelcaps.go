@@ -19,20 +19,52 @@ var capabilityResolver atomic.Pointer[func(ModelProvider, string) *ModelCapabili
 // swap is not stored, and the swap drops the resolution memo.
 var capabilityResolverGen atomic.Uint64
 
+// capabilityRowsResolver reports whether a provider can hold a capability row of
+// its own, which a custom provider with none uses to skip its own lookup. It is
+// installed by the same catalog as capabilityResolver and is always cleared with
+// it: a presence hook left behind by a discarded catalog would outlive the rows
+// it describes.
+var capabilityRowsResolver atomic.Pointer[func(ModelProvider) bool]
+
 // SetCapabilityResolver installs the lookup backing CapabilitiesFor. Passing nil
 // clears it, after which every capability check falls back to the hardcoded
 // per-provider helpers. A new resolver invalidates the resolution memo, and a
 // resolution started before the swap is not stored.
+//
+// The rows hook is cleared with this one, in both directions, since both describe
+// the same catalog: a presence hook left behind would let core skip a lookup the
+// new resolver does answer.
 func SetCapabilityResolver(fn func(provider ModelProvider, model string) *ModelCapabilities) {
 	if fn == nil {
 		capabilityResolver.Store(nil)
 	} else {
 		capabilityResolver.Store(&fn)
 	}
+	capabilityRowsResolver.Store(nil)
 	capabilityResolverGen.Add(1)
 	layeredRequestMu.Lock()
 	clear(layeredRequestMemos)
 	layeredRequestMu.Unlock()
+}
+
+// SetCapabilityRowsResolver installs the presence hook that lets a custom provider
+// skip its own capability lookup when the catalog holds no row it could answer
+// from. Both capability hooks come from the same catalog, so this one is installed
+// right after SetCapabilityResolver, and SetCapabilityResolver clears it again.
+func SetCapabilityRowsResolver(fn func(provider ModelProvider) bool) {
+	if fn == nil {
+		capabilityRowsResolver.Store(nil)
+	} else {
+		capabilityRowsResolver.Store(&fn)
+	}
+}
+
+// CapabilityRowsResolverInstalled reports whether a presence hook is installed. It
+// exists so a test can see that a teardown dropped the hook; both setters above
+// clear it as a side effect, so asking through them cannot tell a cleared hook from
+// a retained one. Production code never needs it.
+func CapabilityRowsResolverInstalled() bool {
+	return capabilityRowsResolver.Load() != nil
 }
 
 // CapabilitiesFor returns the capability record for a (provider, model) pair, or
@@ -200,7 +232,15 @@ func ResolveModelCapsForRequest(ctx *BifrostContext, provider ModelProvider, mod
 		return caps
 	}
 
-	ownRecord, _, ownSent := ownCapabilityRecord(provider, base, model)
+	// A custom provider the catalog holds no row for skips its own lookup: the
+	// presence hook answers the nil that lookup would have built a cache key to
+	// find. Standard providers never reach this path, and a provider the hook
+	// reports present — or a missing hook — looks up exactly as before.
+	var ownRecord *ModelCapabilities
+	ownSent := false
+	if rows := capabilityRowsResolver.Load(); rows == nil || (*rows)(provider) {
+		ownRecord, _, ownSent = ownCapabilityRecord(provider, base, model)
+	}
 	caps := ModelCaps{provider: provider, model: normalizeCapabilityModel(provider, model), record: ownRecord}
 	baseCaps, usedFallback := resolveBaseRecordAsSent(base, provider, model)
 	// The answer always carries the base identity.
@@ -349,6 +389,33 @@ func overlayCapabilities(own, base *ModelCapabilities) *ModelCapabilities {
 	}
 	merged.UnsupportedFields = overlayFieldMap(base.UnsupportedFields, own.UnsupportedFields)
 	merged.ConditionallyUnsupportedFields = overlayFieldMap(base.ConditionallyUnsupportedFields, own.ConditionallyUnsupportedFields)
+	// A row that publishes a ladder asserts the effort surface, so the base family's
+	// rejection of reasoning_effort must not outlive it: the rejection predicate
+	// reads unsupported_fields first, so keeping the inherited entry would strip the
+	// very levels the custom row publishes. Only the entries own does not state
+	// itself are dropped; own's own rejection, explicit true or false, still wins.
+	// The delete runs on a copy: overlayFieldMap hands back the base map itself when
+	// own contributes nothing, and that map belongs to the source record.
+	if len(own.ReasoningEffortLevels) > 0 {
+		if _, stated := own.UnsupportedFields[FieldReasoningEffort]; !stated {
+			if _, inherited := merged.UnsupportedFields[FieldReasoningEffort]; inherited {
+				merged.UnsupportedFields = withoutField(merged.UnsupportedFields, FieldReasoningEffort)
+			}
+		}
+		if _, stated := own.ConditionallyUnsupportedFields[FieldReasoningEffort]; !stated {
+			if _, inherited := merged.ConditionallyUnsupportedFields[FieldReasoningEffort]; inherited {
+				merged.ConditionallyUnsupportedFields = withoutField(merged.ConditionallyUnsupportedFields, FieldReasoningEffort)
+			}
+		}
+	}
+	// The row's renames layer over the base row's, own winning a shared key, the same
+	// way every other map field does. Replacing the table instead would strip the base
+	// row's meaning from everything the row inherits from it: a default written as
+	// "deep" beside high -> deep would name nothing, and an omitted effort would read
+	// as non-reasoning.
+	if len(own.ReasoningEffortRenames) > 0 && len(base.ReasoningEffortRenames) > 0 {
+		merged.ReasoningEffortRenames = overlayFieldMap(base.ReasoningEffortRenames, own.ReasoningEffortRenames)
+	}
 	// A rename the row's own ladder does not list would send an effort it never
 	// publishes; the disabled spelling stays, it is not a reasoning rung.
 	if len(own.ReasoningEffortLevels) > 0 && own.ReasoningEffortRenames == nil && len(merged.ReasoningEffortRenames) > 0 {
@@ -371,6 +438,12 @@ func overlayCapabilities(own, base *ModelCapabilities) *ModelCapabilities {
 	if len(own.ReasoningEffortLevels) > 0 && own.SupportsReasoningEffort == nil {
 		merged.SupportsReasoningEffort = Ptr(true)
 	}
+	// A row that publishes a default effort asserts the reasoning surface the same
+	// way: an omitted effort applies that default, so an inherited "does not reason"
+	// would hide it. A flag or default the row sets itself still wins.
+	if own.DefaultReasoningEffort != nil && *own.DefaultReasoningEffort != "" && own.SupportsReasoning == nil {
+		merged.SupportsReasoning = Ptr(true)
+	}
 	return &merged
 }
 
@@ -385,6 +458,21 @@ func overlayFieldMap[V any](base, own map[string]V) map[string]V {
 	maps.Copy(merged, base)
 	maps.Copy(merged, own)
 	return merged
+}
+
+// withoutField returns m without key, in a copy when key is present. The source
+// map is never modified: an overlay result may be the source record's own map.
+func withoutField[V any](m map[string]V, key string) map[string]V {
+	if _, ok := m[key]; !ok {
+		return m
+	}
+	out := make(map[string]V, len(m))
+	for k, v := range m {
+		if k != key {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 // Provider returns the provider the capabilities were resolved for.

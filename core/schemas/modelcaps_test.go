@@ -182,15 +182,22 @@ func TestResolveModelCapsForRequest_LevelsImplyEffortSupport(t *testing.T) {
 		ReasoningEffortLevels:   []string{"low", "high"},
 		SupportsReasoningEffort: Ptr(false),
 	}
-	baseRow := &ModelCapabilities{SupportsReasoningEffort: Ptr(false)}
+	// Two base rows with opposite answers, so each case proves the direction it
+	// claims. The levels-only case inherits false and the ladder has to override it;
+	// the explicit-flag case inherits true and the custom row's own false has to win.
+	// A single shared base could not tell a copied flag from an inherited one.
+	inherentFalseBase := &ModelCapabilities{SupportsReasoningEffort: Ptr(false)}
+	inherentTrueBase := &ModelCapabilities{SupportsReasoningEffort: Ptr(true)}
 	SetCapabilityResolver(func(p ModelProvider, m string) *ModelCapabilities {
 		switch {
 		case p == "levels_only" && m == "gpt-5.4-mini":
 			return levelsOnly
-		case p == "levels_explicit_false" && m == "gpt-5.4-mini":
+		case p == "levels_explicit_false" && m == "explicit-flag-model":
 			return explicitFalse
 		case p == OpenAI && m == "gpt-5.4-mini":
-			return baseRow
+			return inherentFalseBase
+		case p == OpenAI && m == "explicit-flag-model":
+			return inherentTrueBase
 		}
 		return nil
 	})
@@ -207,10 +214,18 @@ func TestResolveModelCapsForRequest_LevelsImplyEffortSupport(t *testing.T) {
 		}
 	})
 
-	t.Run("an explicit flag on the custom row wins", func(t *testing.T) {
-		caps := ResolveModelCapsForRequest(ctx, "levels_explicit_false", "gpt-5.4-mini")
-		if caps.SupportsReasoningEffort(true) {
-			t.Fatalf("an explicit supports_reasoning_effort=false on the custom row must win")
+	t.Run("an explicit flag on the custom row wins over an inheriting true", func(t *testing.T) {
+		// The base row here says true, so this case fails if the custom row's false is
+		// dropped in favour of support inferred from its ladder: the inherited true
+		// would come through instead.
+		// The base answer on its own, so a fixture that silently stopped inheriting
+		// true could not make the assertion below vacuous.
+		if base := ResolveModelCapsForRequest(ctx, OpenAI, "explicit-flag-model"); !base.SupportsReasoningEffort(false) {
+			t.Fatal("the fixture must inherit effort support from its base row")
+		}
+		caps := ResolveModelCapsForRequest(ctx, "levels_explicit_false", "explicit-flag-model")
+		if caps.SupportsReasoningEffort(false) {
+			t.Fatal("an explicit supports_reasoning_effort=false on the custom row must win over an inheriting true")
 		}
 	})
 }
@@ -292,6 +307,32 @@ func TestClampReasoningEffort_SinglePublishedLevel(t *testing.T) {
 		}
 	})
 
+	t.Run("the lowest level a row renames none onto is active when it cannot disable", func(t *testing.T) {
+		// The row spells "none" as "low" and says it cannot disable reasoning, so
+		// "low" is a published rung a caller can reason at, not a disabled spelling.
+		// Clamping lands on it, and the correction for a disable request must keep it
+		// rather than climbing to the next level up.
+		alwaysReasons := ModelCaps{record: &ModelCapabilities{
+			SupportsReasoningDisable: Ptr(false),
+			ReasoningEffortRenames:   map[string]string{"none": "low"},
+			ReasoningEffortLevels:    []string{"low", "high"},
+		}}
+		if got := alwaysReasons.LowestActiveReasoningEffort(nil, false); got != "low" {
+			t.Fatalf("a row that cannot disable reasoning must correct a disable request to its own lowest active rung, got %q", got)
+		}
+
+		// The same ladder on a row that CAN disable reasoning: "low" is then the
+		// row's disabled spelling, so the correction has to skip it.
+		disableable := ModelCaps{record: &ModelCapabilities{
+			SupportsReasoningDisable: Ptr(true),
+			ReasoningEffortRenames:   map[string]string{"none": "low"},
+			ReasoningEffortLevels:    []string{"low", "high"},
+		}}
+		if got := disableable.LowestActiveReasoningEffort(nil, true); got != "high" {
+			t.Fatalf("a row that permits disabling must not correct onto its disabled spelling, got %q", got)
+		}
+	})
+
 	t.Run("an unrankable ladder falls back to a published label", func(t *testing.T) {
 		custom := ModelCaps{record: &ModelCapabilities{ReasoningEffortLevels: []string{"shallow", "deep"}}}
 		got := custom.ClampReasoningEffort("medium", nil)
@@ -300,6 +341,88 @@ func TestClampReasoningEffort_SinglePublishedLevel(t *testing.T) {
 		}
 		if got != "shallow" {
 			t.Fatalf("the row's first published level answers, got %q", got)
+		}
+	})
+}
+
+// TestLowestActiveReasoningEffort_PublishedLadder pins the correction an
+// always-reasoning model receives for a request that asked to disable reasoning: the
+// FIRST active level the row publishes, whatever its spelling, and never a label that
+// only disables reasoning on that row.
+func TestLowestActiveReasoningEffort_PublishedLadder(t *testing.T) {
+	caps := func(levels []string, renames map[string]string, canDisable *bool) ModelCaps {
+		return ModelCaps{record: &ModelCapabilities{
+			ReasoningEffortLevels:    levels,
+			ReasoningEffortRenames:   renames,
+			SupportsReasoningDisable: canDisable,
+		}}
+	}
+
+	t.Run("the lowest published level wins even when it cannot be ranked", func(t *testing.T) {
+		// "shallow" is not on the canonical ladder, so clamping from "minimal" cannot
+		// rank it and would answer "high"; the row still publishes it first.
+		c := caps([]string{"shallow", "high"}, nil, Ptr(false))
+		if got := c.LowestActiveReasoningEffort(nil, false); got != "shallow" {
+			t.Fatalf("the first published level is the lowest one, got %q", got)
+		}
+	})
+
+	t.Run("a rename-mapped lowest level is active when the row cannot disable", func(t *testing.T) {
+		c := caps([]string{"low", "high"}, map[string]string{"none": "low"}, Ptr(false))
+		if got := c.LowestActiveReasoningEffort(nil, false); got != "low" {
+			t.Fatalf("a row that cannot disable reasoning keeps its lowest rung active, got %q", got)
+		}
+	})
+
+	t.Run("a disabled spelling of the lowest rung is skipped", func(t *testing.T) {
+		// Both none and minimal spell the disabled state as "off": neither is published
+		// as a rung, and the first published level carries the correction.
+		c := caps([]string{"low", "high"}, map[string]string{"none": "off", "minimal": "off"}, Ptr(false))
+		if got := c.LowestActiveReasoningEffort(nil, false); got != "low" {
+			t.Fatalf("the correction lands on the first published level, got %q", got)
+		}
+	})
+
+	t.Run("a row that permits disabling skips its disabled spelling", func(t *testing.T) {
+		c := caps([]string{"off", "low", "high"}, map[string]string{"none": "off"}, Ptr(true))
+		if got := c.LowestActiveReasoningEffort(nil, true); got != "low" {
+			t.Fatalf("a row that can disable must not correct onto its disabled spelling, got %q", got)
+		}
+	})
+
+	t.Run("the canonical none is never the replacement", func(t *testing.T) {
+		// A ladder that publishes the literal "none" first: it is the disabled value
+		// itself, never an active level, so the correction must skip it even on a row
+		// that cannot disable reasoning (where every spelling is otherwise eligible).
+		c := caps([]string{"none", "low"}, nil, Ptr(false))
+		if got := c.LowestActiveReasoningEffort(nil, false); got != "low" {
+			t.Fatalf("the correction must never leave the canonical none in place, got %q", got)
+		}
+	})
+
+	t.Run("a non-literal published rung stays eligible", func(t *testing.T) {
+		// "deep" is not the canonical disabled word, and the row publishes it as a rung
+		// on a model that cannot disable reasoning, so it is a usable answer.
+		c := caps([]string{"deep", "high"}, nil, Ptr(false))
+		if got := c.LowestActiveReasoningEffort(nil, false); got != "deep" {
+			t.Fatalf("a published non-literal rung is an active level, got %q", got)
+		}
+	})
+
+	t.Run("an unset row flag follows the caller's disable decision", func(t *testing.T) {
+		// The row leaves supports_reasoning_disable unset, so the effective answer comes
+		// from the fallback. The row's flag alone must not decide: with the fallback
+		// saying the model cannot disable reasoning, its none-rename target is a rung.
+		c := caps([]string{"low", "high"}, map[string]string{"none": "low"}, nil)
+		if c.CanDisableReasoning(false) {
+			t.Fatal("the fallback must answer for an unset row flag")
+		}
+		if got := c.LowestActiveReasoningEffort(nil, false); got != "low" {
+			t.Fatalf("an unset row flag must not hide a rung the fallback makes active, got %q", got)
+		}
+		// The same row with the fallback saying it CAN disable keeps "low" disabled.
+		if got := c.LowestActiveReasoningEffort(nil, true); got != "high" {
+			t.Fatalf("a row the fallback lets disable must skip its disabled spelling, got %q", got)
 		}
 	})
 }
@@ -997,6 +1120,213 @@ func TestResolveModelCapsForRequest_MemoInvalidation(t *testing.T) {
 	})
 }
 
+// TestResolveModelCapsForRequest_RowlessProviderStaysOnTheBaseRow pins that a
+// custom provider whose own row is nil still resolves through its base family's
+// row: its effort renames, ladder and limits all apply, and the answer carries the
+// base identity. With no presence hook installed — the shape of a catalog that does
+// not report row presence — the own lookup still runs, which is what makes the
+// hook an optimization and not a behavioural change.
+func TestResolveModelCapsForRequest_RowlessProviderStaysOnTheBaseRow(t *testing.T) {
+	t.Cleanup(func() { SetCapabilityResolver(nil) })
+	baseRow := &ModelCapabilities{
+		ReasoningEffortRenames: map[string]string{"none": "off"},
+		MaxOutputTokens:        Ptr(64000),
+		ReasoningEffortLevels:  []string{"off", "low", "medium", "high"},
+	}
+	var asked []ModelProvider
+	SetCapabilityResolver(func(p ModelProvider, m string) *ModelCapabilities {
+		asked = append(asked, p)
+		if p == OpenAI && m == "gpt-5.4-mini" {
+			return baseRow
+		}
+		return nil
+	})
+	ctx := NewBifrostContextWithValue(context.Background(), NoDeadline, BifrostContextKeyBaseProviderType, OpenAI)
+
+	caps := ResolveModelCapsForRequest(ctx, "rowless-custom", "gpt-5.4-mini")
+	if caps.Record() != baseRow {
+		t.Fatalf("a rowless custom provider must resolve the base row, got %v", caps.Record())
+	}
+	if got := caps.Provider(); got != OpenAI {
+		t.Fatalf("the answer must carry the base identity, got %q", got)
+	}
+	if got := caps.NormalizeReasoningEffort("none", nil); got != "off" {
+		t.Fatalf("the base row's renames must apply, got %q", got)
+	}
+	if got := caps.ClampReasoningEffort("max", nil); got != "high" {
+		t.Fatalf("the base row's ladder must clamp, got %q", got)
+	}
+	if got := caps.MaxOutputTokens(0); got != 64000 {
+		t.Fatalf("the base row's limit must apply, got %d", got)
+	}
+	if !slices.Contains(asked, ModelProvider("rowless-custom")) {
+		t.Error("with no presence hook, core must still ask the resolver for the custom provider's own row")
+	}
+}
+
+// TestResolveModelCapsForRequest_RowlessOwnLookupSkipped pins the presence hook's
+// whole point: a custom provider the catalog holds no row for never asks the
+// capability resolver for its own row, so the catalog builds no cache key and
+// takes no cache lock for a row it does not have. The answer is the same one the
+// skipped lookup would have produced — a nil own row — so the base family's record,
+// its renames and its limits all still apply.
+func TestResolveModelCapsForRequest_RowlessOwnLookupSkipped(t *testing.T) {
+	t.Cleanup(func() { SetCapabilityResolver(nil) })
+	baseRow := &ModelCapabilities{
+		ReasoningEffortRenames: map[string]string{"none": "off"},
+		MaxOutputTokens:        Ptr(64000),
+	}
+	var asked []ModelProvider
+	SetCapabilityResolver(func(p ModelProvider, m string) *ModelCapabilities {
+		asked = append(asked, p)
+		if p == OpenAI && m == "gpt-5.4-mini" {
+			return baseRow
+		}
+		return nil
+	})
+	SetCapabilityRowsResolver(func(provider ModelProvider) bool { return provider != "rowless-custom" })
+	ctx := NewBifrostContextWithValue(context.Background(), NoDeadline, BifrostContextKeyBaseProviderType, OpenAI)
+
+	caps := ResolveModelCapsForRequest(ctx, "rowless-custom", "gpt-5.4-mini")
+	if caps.Record() != baseRow {
+		t.Fatalf("a rowless custom provider must resolve the base row, got %v", caps.Record())
+	}
+	if got := caps.NormalizeReasoningEffort("none", nil); got != "off" {
+		t.Fatalf("the base row's renames must apply, got %q", got)
+	}
+	if got := caps.MaxOutputTokens(0); got != 64000 {
+		t.Fatalf("the base row's limit must apply, got %d", got)
+	}
+	if slices.Contains(asked, ModelProvider("rowless-custom")) {
+		t.Errorf("a provider the presence hook reports rowless must not be looked up, asked %v", asked)
+	}
+	if len(asked) != 1 || asked[0] != OpenAI {
+		t.Errorf("only the base lookup must run, asked %v", asked)
+	}
+}
+
+// A presence hook reporting the provider present leaves the resolution exactly as
+// it was: the own lookup runs, and whatever it answers layers over the base row.
+func TestResolveModelCapsForRequest_PresentProviderStillLooksUpItsOwnRow(t *testing.T) {
+	t.Cleanup(func() { SetCapabilityResolver(nil) })
+	ownRow := &ModelCapabilities{
+		ReasoningEffortRenames: map[string]string{"none": "off"},
+		ReasoningEffortLevels:  []string{"off", "low", "medium", "high", "max"},
+	}
+	baseRow := &ModelCapabilities{
+		MaxOutputTokens: Ptr(64000),
+		ServiceTiers:    []string{"priority"},
+	}
+	var asked []ModelProvider
+	SetCapabilityResolver(func(p ModelProvider, m string) *ModelCapabilities {
+		asked = append(asked, p)
+		switch {
+		case p == "custom-withrow" && m == "gpt-5.4-mini":
+			return ownRow
+		case p == OpenAI && m == "gpt-5.4-mini":
+			return baseRow
+		}
+		return nil
+	})
+	SetCapabilityRowsResolver(func(ModelProvider) bool { return true })
+	ctx := NewBifrostContextWithValue(context.Background(), NoDeadline, BifrostContextKeyBaseProviderType, OpenAI)
+
+	caps := ResolveModelCapsForRequest(ctx, "custom-withrow", "gpt-5.4-mini")
+	if !slices.Contains(asked, ModelProvider("custom-withrow")) {
+		t.Error("a provider the presence hook reports present must still be looked up")
+	}
+	if got := caps.NormalizeReasoningEffort("none", nil); got != "off" {
+		t.Fatalf("the custom row's renames must win, got %q", got)
+	}
+	if got := caps.MaxOutputTokens(0); got != 64000 {
+		t.Fatalf("the base row's limit must survive the layering, got %d", got)
+	}
+	if !caps.ServiceTierSupported(BifrostServiceTierPriority, false) {
+		t.Error("the base row's service tiers must survive the layering")
+	}
+}
+
+// The presence hook describes the same catalog as the capability resolver, so it
+// must never outlive it: clearing or replacing the resolver drops the hook, or core
+// would keep skipping an own lookup the next resolver does answer.
+func TestSetCapabilityResolver_ClearsTheRowsResolver(t *testing.T) {
+	t.Cleanup(func() { SetCapabilityResolver(nil) })
+	baseRow := &ModelCapabilities{MaxOutputTokens: Ptr(64000)}
+	ownRow := &ModelCapabilities{MaxOutputTokens: Ptr(1024)}
+	install := func() {
+		SetCapabilityResolver(func(p ModelProvider, _ string) *ModelCapabilities {
+			switch p {
+			case "custom-withrow":
+				return ownRow
+			case OpenAI:
+				return baseRow
+			}
+			return nil
+		})
+	}
+
+	t.Run("cleared", func(t *testing.T) {
+		install()
+		SetCapabilityRowsResolver(func(ModelProvider) bool { return false })
+		SetCapabilityResolver(nil)
+		if capabilityRowsResolver.Load() != nil {
+			t.Fatal("SetCapabilityResolver(nil) left the presence hook installed")
+		}
+	})
+
+	// A replaced resolver must answer for a provider the old hook called rowless:
+	// the hook is gone, so the own lookup runs and the custom row layers again.
+	t.Run("replaced", func(t *testing.T) {
+		install()
+		SetCapabilityRowsResolver(func(ModelProvider) bool { return false })
+		var asked []ModelProvider
+		SetCapabilityResolver(func(p ModelProvider, _ string) *ModelCapabilities {
+			asked = append(asked, p)
+			switch p {
+			case "custom-withrow":
+				return ownRow
+			case OpenAI:
+				return baseRow
+			}
+			return nil
+		})
+		if capabilityRowsResolver.Load() != nil {
+			t.Fatal("a replaced resolver left the presence hook installed")
+		}
+		ctx := NewBifrostContextWithValue(context.Background(), NoDeadline, BifrostContextKeyBaseProviderType, OpenAI)
+		caps := ResolveModelCapsForRequest(ctx, "custom-withrow", "gpt-5.4-mini")
+		if !slices.Contains(asked, ModelProvider("custom-withrow")) {
+			t.Fatalf("the own lookup was skipped after a resolver swap, asked %v", asked)
+		}
+		if got := caps.MaxOutputTokens(0); got != 1024 {
+			t.Fatalf("the replacement resolver's own row must layer, got %d", got)
+		}
+	})
+}
+
+// A standard provider never reaches the custom own-lookup path, so the presence
+// hook must not be consulted for it at all.
+func TestResolveModelCapsForRequest_StandardProviderIgnoresTheRowsResolver(t *testing.T) {
+	t.Cleanup(func() { SetCapabilityResolver(nil) })
+	row := &ModelCapabilities{MaxOutputTokens: Ptr(4096)}
+	SetCapabilityResolver(func(p ModelProvider, m string) *ModelCapabilities {
+		if p == OpenAI {
+			return row
+		}
+		return nil
+	})
+	calls := 0
+	SetCapabilityRowsResolver(func(ModelProvider) bool { calls++; return false })
+
+	caps := ResolveModelCapsForRequest(NewBifrostContext(context.Background(), NoDeadline), OpenAI, "gpt-5.4-mini")
+	if caps.Record() != row {
+		t.Fatalf("a standard provider must resolve its own row, got %v", caps.Record())
+	}
+	if calls != 0 {
+		t.Errorf("the presence hook ran %d times for a standard provider, want 0", calls)
+	}
+}
+
 // BenchmarkResolveModelCapsForRequest measures the per-request resolution cost
 // for a standard provider, a custom provider inheriting the base row, and a
 // custom provider whose own row is layered over the base row.
@@ -1032,4 +1362,126 @@ func BenchmarkResolveModelCapsForRequest(b *testing.B) {
 			}
 		})
 	}
+
+	// Production installs the presence hook, so a rowless custom provider skips its
+	// own lookup instead of paying for it on every request. SetCapabilityResolver
+	// clears the hook, so the cases above run without it: the no-hook numbers are the
+	// control, the hooked ones are what a gateway actually does. Each case installs
+	// the answer the catalog would give for its provider, as a constant, so the
+	// measurement is the resolution and not the hook's own bookkeeping.
+	hooked := []struct {
+		name     string
+		ctx      *BifrostContext
+		provider ModelProvider
+		hasRows  bool
+	}{
+		{"standard", plain, OpenAI, true},
+		{"custom_inherits", custom, "norow", false},
+		{"custom_layered", custom, "withrow", true},
+	}
+	b.Run("hooked", func(b *testing.B) {
+		for _, c := range hooked {
+			b.Run(c.name, func(b *testing.B) {
+				SetCapabilityRowsResolver(func(ModelProvider) bool { return c.hasRows })
+				b.Cleanup(func() { SetCapabilityRowsResolver(nil) })
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					_ = ResolveModelCapsForRequest(c.ctx, c.provider, "gpt-5.4-mini")
+				}
+			})
+		}
+	})
+}
+
+// TestResolveModelCapsForRequest_LadderClearsInheritedEffortRejection pins that a
+// custom row publishing a ladder asserts the effort surface: the base family's
+// unsupported_fields.reasoning_effort must not keep rejecting an effort the custom
+// row publishes. Own's own rejection, including an explicit false, still wins, as
+// does a base entry own re-states.
+func TestResolveModelCapsForRequest_LadderClearsInheritedEffortRejection(t *testing.T) {
+	t.Cleanup(func() { SetCapabilityResolver(nil) })
+	baseRow := &ModelCapabilities{
+		UnsupportedFields: map[string]bool{FieldReasoningEffort: true, FieldTemperature: true},
+	}
+	ladderRow := &ModelCapabilities{
+		ReasoningEffortLevels: []string{"low", "high"},
+	}
+	// Only the field entry: a SupportsReasoningEffort false here would keep the
+	// rejection alive on its own, and the case below would pass even if layering
+	// ignored the custom row's own unsupported_fields entry.
+	explicitRow := &ModelCapabilities{
+		ReasoningEffortLevels: []string{"low", "high"},
+		UnsupportedFields:     map[string]bool{FieldReasoningEffort: true},
+	}
+	// A base row that does NOT reject reasoning_effort, so own's stated entry is the
+	// only thing that can produce the rejection: dropping it at merge time then
+	// changes the answer instead of being masked by the base's identical entry.
+	plainBaseRow := &ModelCapabilities{
+		UnsupportedFields: map[string]bool{FieldTemperature: true},
+	}
+	noLadderRow := &ModelCapabilities{MaxOutputTokens: Ptr(1024)}
+	SetCapabilityResolver(func(p ModelProvider, m string) *ModelCapabilities {
+		switch {
+		case p == "ladder-custom" && m == "gpt-5.4-mini":
+			return ladderRow
+		case p == "explicit-custom" && m == "gpt-5.4-mini":
+			return explicitRow
+		case p == "explicit-custom" && m == "plain-base":
+			return explicitRow
+		case p == OpenAI && m == "plain-base":
+			return plainBaseRow
+		case p == "ladderless-custom" && m == "gpt-5.4-mini":
+			return noLadderRow
+		case p == OpenAI && m == "gpt-5.4-mini":
+			return baseRow
+		}
+		return nil
+	})
+	ctx := NewBifrostContextWithValue(context.Background(), NoDeadline, BifrostContextKeyBaseProviderType, OpenAI)
+
+	t.Run("a published ladder drops the inherited rejection", func(t *testing.T) {
+		caps := ResolveModelCapsForRequest(ctx, "ladder-custom", "gpt-5.4-mini")
+		if caps.FieldUnsupported(FieldReasoningEffort, false) {
+			t.Fatal("the inherited reasoning_effort rejection must not outlive the custom row's ladder")
+		}
+		if !caps.SupportsReasoningEffort(true) {
+			t.Fatal("a row publishing a ladder asserts the effort surface")
+		}
+		if got := caps.NormalizeReasoningEffort("high", nil); got != "high" {
+			t.Fatalf("a published level must survive normalization, got %q", got)
+		}
+		// Another inherited restriction is untouched: only the effort entry is
+		// cleared, not the base family's whole field map.
+		if !caps.FieldUnsupported(FieldTemperature, false) {
+			t.Fatal("the base row's other field restrictions must survive the overlay")
+		}
+	})
+
+	t.Run("own rejection still wins over its own ladder", func(t *testing.T) {
+		caps := ResolveModelCapsForRequest(ctx, "explicit-custom", "gpt-5.4-mini")
+		if !caps.FieldUnsupported(FieldReasoningEffort, false) {
+			t.Fatal("an explicit reasoning_effort rejection on the custom row must survive")
+		}
+	})
+
+	t.Run("own rejection survives a base that never rejected", func(t *testing.T) {
+		// The base family here accepts reasoning_effort, so only the custom row's own
+		// entry can account for the rejection. Ignoring that entry at merge time
+		// leaves the base's answer (accepted), which is what this case catches.
+		caps := ResolveModelCapsForRequest(ctx, "explicit-custom", "plain-base")
+		if !caps.FieldUnsupported(FieldReasoningEffort, false) {
+			t.Fatal("the custom row's own reasoning_effort rejection must not depend on the base row also rejecting")
+		}
+		if !caps.FieldUnsupported(FieldTemperature, false) {
+			t.Fatal("the base row's other field restrictions still apply")
+		}
+	})
+
+	t.Run("a row with no ladder keeps the inherited rejection", func(t *testing.T) {
+		caps := ResolveModelCapsForRequest(ctx, "ladderless-custom", "gpt-5.4-mini")
+		if !caps.FieldUnsupported(FieldReasoningEffort, false) {
+			t.Fatal("only a published ladder asserts the effort surface")
+		}
+	})
 }
